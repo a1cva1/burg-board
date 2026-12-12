@@ -25,6 +25,7 @@ import android.widget.Button
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.PopupWindow
 import android.widget.TextView
 import org.json.JSONArray
 import java.net.URL
@@ -69,6 +70,7 @@ class KeyboardService : InputMethodService() {
     private var selecting = false
     private var panel = Panel.NONE
     private var root: LinearLayout? = null
+    private var keyPopup: PopupWindow? = null
     private val handler = Handler(Looper.getMainLooper())
 
     private var currentWord = ""
@@ -87,6 +89,7 @@ class KeyboardService : InputMethodService() {
 
     override fun onCreate() {
         super.onCreate()
+        Crash.install(this)
         clipboard.addPrimaryClipChangedListener(clipListener)
     }
 
@@ -98,7 +101,7 @@ class KeyboardService : InputMethodService() {
     override fun onCreateInputView(): View {
         val view = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), dp(6), dp(4), dp(8))
+            setPadding(dp(2), dp(4), dp(2), dp(6))
         }
         root = view
         render()
@@ -137,6 +140,11 @@ class KeyboardService : InputMethodService() {
     private fun setPrefBool(key: String, value: Boolean) {
         getSharedPreferences(Layouts.PREFS, MODE_PRIVATE).edit().putBoolean(key, value).apply()
     }
+
+    private fun kbScale(): Float =
+        getSharedPreferences(Layouts.PREFS, MODE_PRIVATE).getFloat("kb_scale", 1.0f)
+
+    private fun scaledDp(value: Int): Int = dp((value * kbScale()).toInt().coerceAtLeast(28))
 
     // ---------- rendering ----------
 
@@ -234,6 +242,7 @@ class KeyboardService : InputMethodService() {
         }
         fun tool(icon: Int, target: Panel) {
             layout.addView(iconKey(icon, 1f, heightDp = 46, transparent = true) {
+                menuOpen = false
                 panel = if (panel == target) Panel.NONE else target
                 if (panel == Panel.CLIPBOARD) captureClip()
                 render()
@@ -313,8 +322,32 @@ class KeyboardService : InputMethodService() {
         }
     }
 
+    /** Nav bar inside every panel: back + jump straight to any other
+     *  option, so you never have to close a panel to reach the next one. */
+    private fun panelNav(): LinearLayout {
+        val nav = rowContainer()
+        nav.addView(key("←", 0.9f, heightDp = 44, transparent = true) {
+            panel = Panel.NONE
+            render()
+        })
+        fun tool(icon: Int, target: Panel) {
+            nav.addView(iconKey(icon, 1f, heightDp = 44, transparent = true) {
+                if (target == Panel.CLIPBOARD) captureClip()
+                panel = target
+                render()
+            })
+        }
+        tool(R.drawable.ic_clipboard, Panel.CLIPBOARD)
+        tool(R.drawable.ic_edit, Panel.EDIT)
+        tool(R.drawable.ic_translate, Panel.TRANSLATE)
+        tool(R.drawable.ic_emoji, Panel.EMOJI)
+        tool(R.drawable.ic_settings, Panel.SETTINGS)
+        return nav
+    }
+
     private fun panelView(): View {
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(panelNav())
         when (panel) {
             Panel.CLIPBOARD -> fillClipboard(content)
             Panel.EDIT -> fillEdit(content)
@@ -326,7 +359,7 @@ class KeyboardService : InputMethodService() {
         }
         return ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(224)
+                LinearLayout.LayoutParams.MATCH_PARENT, scaledDp(224)
             )
             addView(content)
         }
@@ -353,6 +386,26 @@ class KeyboardService : InputMethodService() {
         }
         toggle("Number row", "number_row", true)
         toggle("Word suggestions", "suggestions", true)
+        toggle("Key popup", "key_popup", true)
+        content.addView(panelText("Keyboard size"))
+        val sizes = rowContainer()
+        for ((label, scale) in listOf("S" to 0.85f, "M" to 1.0f, "L" to 1.15f, "XL" to 1.3f)) {
+            val active = kbScale() == scale
+            sizes.addView(key(if (active) "$label ✓" else label, 1f, heightDp = 48) {
+                getSharedPreferences(Layouts.PREFS, MODE_PRIVATE)
+                    .edit().putFloat("kb_scale", scale).apply()
+                render()
+            })
+        }
+        content.addView(sizes)
+        content.addView(key("Open Burg Board app (languages, updates, bug report)", 1f, heightDp = 52) {
+            startActivity(Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(52)
+            ).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) }
+        })
         content.addView(key("Theme", 1f, heightDp = 52) {
             panel = Panel.THEME
             render()
@@ -765,14 +818,14 @@ class KeyboardService : InputMethodService() {
             panel = Panel.NONE
             render()
         })
-        layout.addView(key(",", 0.75f) { commit(",") })
-        layout.addView(iconKey(R.drawable.ic_emoji, 0.75f) {
+        layout.addView(key(",", 0.65f) { commit(",") })
+        layout.addView(iconKey(R.drawable.ic_emoji, 0.85f, iconPaddingDp = 3) {
             panel = if (panel == Panel.EMOJI) Panel.NONE else Panel.EMOJI
             render()
         })
         layout.addView(key(layout().name, 3.8f) { commit(" ") })
         layout.addView(key(".", 0.75f) { commit(".") })
-        layout.addView(iconKey(R.drawable.ic_enter, 1.75f) { enter() })
+        layout.addView(iconKey(R.drawable.ic_enter, 1.75f, iconPaddingDp = 7) { enter() })
         return layout
     }
 
@@ -857,6 +910,7 @@ class KeyboardService : InputMethodService() {
         weight: Float,
         heightDp: Int = 50,
         transparent: Boolean = false,
+        iconPaddingDp: Int = 9,
         action: () -> Unit
     ): ImageButton {
         val theme = theme()
@@ -864,13 +918,13 @@ class KeyboardService : InputMethodService() {
             setImageResource(icon)
             setColorFilter(theme.text)
             scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setPadding(dp(iconPaddingDp), dp(iconPaddingDp), dp(iconPaddingDp), dp(iconPaddingDp))
             background = if (transparent) null else GradientDrawable().apply {
                 cornerRadius = dp(7).toFloat()
                 setColor(theme.key)
             }
-            layoutParams = LinearLayout.LayoutParams(0, dp(heightDp), weight).apply {
-                setMargins(dp(3), dp(4), dp(3), dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, scaledDp(heightDp), weight).apply {
+                setMargins(dp(1), dp(2), dp(1), dp(2))
             }
             setOnClickListener { action() }
         }
@@ -912,11 +966,57 @@ class KeyboardService : InputMethodService() {
             setPadding(0, 0, 0, 0)
             minWidth = 0
             minimumWidth = 0
-            layoutParams = LinearLayout.LayoutParams(0, dp(heightDp), weight).apply {
-                setMargins(dp(3), dp(4), dp(3), dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, scaledDp(heightDp), weight).apply {
+                setMargins(dp(1), dp(2), dp(1), dp(2))
             }
             setOnClickListener { action() }
+            if (!transparent && label.length == 1 && prefBool("key_popup", true)) {
+                setOnTouchListener { view, event ->
+                    when (event.action) {
+                        MotionEvent.ACTION_DOWN -> showKeyPopup(view, label)
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> hideKeyPopup()
+                    }
+                    false
+                }
+            }
         }
+    }
+
+    /** Gboard-style circular key preview floating above the pressed key. */
+    private fun showKeyPopup(anchor: View, label: String) {
+        hideKeyPopup()
+        val theme = theme()
+        val bubble = TextView(this).apply {
+            text = label
+            textSize = 30f
+            gravity = Gravity.CENTER
+            setTextColor(theme.text)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(theme.key)
+                setStroke(dp(1), theme.bg)
+            }
+        }
+        val size = dp(62)
+        val popup = PopupWindow(bubble, size, size, false).apply {
+            isTouchable = false
+            isClippingEnabled = false
+        }
+        val location = IntArray(2)
+        anchor.getLocationInWindow(location)
+        val x = location[0] + anchor.width / 2 - size / 2
+        val y = location[1] - size - dp(6)
+        try {
+            popup.showAtLocation(anchor, Gravity.NO_GRAVITY, x, y)
+            keyPopup = popup
+        } catch (e: Exception) {
+            keyPopup = null
+        }
+    }
+
+    private fun hideKeyPopup() {
+        try { keyPopup?.dismiss() } catch (e: Exception) { }
+        keyPopup = null
     }
 
     private fun rowContainer(): LinearLayout = LinearLayout(this).apply {
