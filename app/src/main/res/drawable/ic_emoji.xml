@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Gboard-style emoji icon: outline face, dot eyes, smile. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:pathData="M12,3.6 A8.4,8.4 0 1,0 12,20.4 A8.4,8.4 0 1,0 12,3.6"
+        android:strokeColor="#FFFFFF" android:strokeWidth="1.4"
+        android:fillColor="#00000000" android:strokeLineCap="round"/>
+    <path android:pathData="M8.8,9.4 A1.0,1.0 0 1,0 8.8,11.4 A1.0,1.0 0 1,0 8.8,9.4"
+        android:fillColor="#FFFFFF"/>
+    <path android:pathData="M15.2,9.4 A1.0,1.0 0 1,0 15.2,11.4 A1.0,1.0 0 1,0 15.2,9.4"
+        android:fillColor="#FFFFFF"/>
+    <path android:pathData="M7.9,14.0 C9.3,16.1 14.7,16.1 16.1,14.0"
+        android:strokeColor="#FFFFFF" android:strokeWidth="1.4"
+        android:fillColor="#00000000" android:strokeLineCap="round"/>
+</vector>
