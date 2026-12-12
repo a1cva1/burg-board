@@ -55,14 +55,19 @@ class MainActivity : Activity() {
             text = "\nDownloaded packs: " +
                 Layouts.installedPacks(this@MainActivity).joinToString { it.name }
                     .ifEmpty { "none yet" } +
-                "\nPaste the raw GitHub layouts folder URL, then download a pack:"
+                "\nTap a download button below to get a language pack:"
             textSize = 16f
         }
         root.addView(status)
 
         val urlInput = EditText(this).apply {
-            hint = "https://raw.githubusercontent.com/USER/REPO/main/layouts"
-            setText(prefs.getString(Layouts.KEY_LAYOUT_URL, ""))
+            hint = "Layouts folder URL"
+            setText(
+                prefs.getString(
+                    Layouts.KEY_LAYOUT_URL,
+                    "https://raw.githubusercontent.com/a1cva1/burg-board/main/layouts"
+                )
+            )
             textSize = 14f
         }
         root.addView(urlInput)
