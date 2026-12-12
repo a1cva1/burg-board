@@ -1,6 +1,7 @@
 package app.newkeyboard
 
 import android.content.ClipData
+import android.view.DragEvent
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.BitmapFactory
@@ -61,6 +62,8 @@ class KeyboardService : InputMethodService() {
     private var capsLock = false
     private var lastShiftTap = 0L
     private var gifTyping = false
+    private var selectedPinSlot = 0
+    private var lastEndedWord = false
     private var symbols = 0 // 0 = letters, 1 = ?123 page, 2 = =< page (Gboard)
     // Only English is bundled. Other languages are downloaded packs;
     // this toggles between bundled English and the active downloaded pack.
@@ -204,16 +207,98 @@ class KeyboardService : InputMethodService() {
      * voice typing mic on the right. Feature options stay hidden until
      * the menu is toggled open.
      */
+    // ---------- customizable toolbar pins (Gboard-style) ----------
+
+    private val pinTools = listOf(
+        "clipboard", "edit", "translate", "emoji", "theme", "settings", "globe"
+    )
+
+    private fun pinAt(slot: Int): String {
+        val defaults = listOf("clipboard", "emoji", "translate")
+        return getSharedPreferences(Layouts.PREFS, MODE_PRIVATE)
+            .getString("pin_$slot", defaults[slot]) ?: defaults[slot]
+    }
+
+    private fun setPin(slot: Int, tool: String) {
+        getSharedPreferences(Layouts.PREFS, MODE_PRIVATE)
+            .edit().putString("pin_$slot", tool).apply()
+    }
+
+    private fun pinIcon(tool: String): Int = when (tool) {
+        "edit" -> R.drawable.ic_edit
+        "translate" -> R.drawable.ic_translate
+        "emoji" -> R.drawable.ic_emoji
+        "theme" -> R.drawable.ic_theme
+        "settings" -> R.drawable.ic_settings
+        "globe" -> R.drawable.ic_globe
+        else -> R.drawable.ic_clipboard
+    }
+
+    private fun openPinTool(tool: String) {
+        when (tool) {
+            "edit" -> panel = Panel.EDIT
+            "translate" -> panel = Panel.TRANSLATE
+            "emoji" -> panel = Panel.EMOJI
+            "theme" -> panel = Panel.THEME
+            "settings" -> panel = Panel.SETTINGS
+            "globe" -> {
+                if (Layouts.activePack(this) == null) {
+                    voiceStatus = "Only English is built in. Download a language pack in the app (menu > Open app)."
+                    panel = Panel.MENU
+                } else {
+                    usePack = !usePack
+                    avroBuffer = ""
+                    currentWord = ""
+                }
+            }
+            else -> { captureClip(); panel = Panel.CLIPBOARD }
+        }
+        render()
+    }
+
+    /** One pinned toolbar icon. Long-press and drag to reorder slots. */
+    private fun pinKey(slot: Int): ImageButton {
+        val tool = pinAt(slot)
+        val button = iconKey(pinIcon(tool), 0.72f, heightDp = 46, transparent = true) {
+            openPinTool(tool)
+        }
+        button.setOnLongClickListener { view ->
+            val data = ClipData.newPlainText("pin", slot.toString())
+            view.startDragAndDrop(data, View.DragShadowBuilder(view), slot, 0)
+            true
+        }
+        button.setOnDragListener { _, event ->
+            when (event.action) {
+                DragEvent.ACTION_DRAG_STARTED -> true
+                DragEvent.ACTION_DROP -> {
+                    val from = event.localState as? Int
+                    if (from != null && from != slot) {
+                        val a = pinAt(from)
+                        val b = pinAt(slot)
+                        setPin(from, b)
+                        setPin(slot, a)
+                        render()
+                    }
+                    true
+                }
+                else -> true
+            }
+        }
+        return button
+    }
+
     private fun topBar(): LinearLayout {
         val layout = rowContainer()
         layout.addView(iconKey(R.drawable.ic_menu, 0.8f, heightDp = 46, transparent = true) {
             panel = if (panel == Panel.MENU) Panel.NONE else Panel.MENU
             render()
         })
+        // Three pinned options, always visible (even while typing).
+        repeat(3) { slot -> layout.addView(pinKey(slot)) }
         suggestionButtons.clear()
         if (prefBool("suggestions", true)) {
             repeat(3) {
-                val button = key("", 1.6f, heightDp = 46, transparent = true) { }
+                val button = key("", 1.15f, heightDp = 46, transparent = true) { }
                 button.setOnClickListener {
                     val word = button.text.toString()
                     if (word.isNotBlank()) {
@@ -230,7 +315,7 @@ class KeyboardService : InputMethodService() {
             }
             updateSuggestions()
         } else {
-            layout.addView(spacer(4.8f))
+            layout.addView(spacer(3.45f))
         }
         layout.addView(iconKey(R.drawable.ic_mic, 0.8f, heightDp = 46, transparent = true) {
             startVoiceTyping()
@@ -321,7 +406,15 @@ class KeyboardService : InputMethodService() {
             dictionary.filter { it.lowercase().startsWith(prefix) && it.lowercase() != prefix }
                 .take(3)
         }
-        val shown = (matches + listOf(currentWord).filter { it.isNotEmpty() }).distinct().take(3)
+        val shown = if (prefix.isEmpty()) {
+            // After space / full stop / comma the options stay: predict
+            // likely next words instead of going blank.
+            if (isBangla()) listOf("আমি", "আর", "ধন্যবাদ")
+            else if (lastEndedWord) listOf("I", "the", "thanks")
+            else matches
+        } else {
+            (matches + listOf(currentWord)).distinct().take(3)
+        }
         suggestionButtons.forEachIndexed { index, button ->
             button.text = shown.getOrElse(index) { "" }
         }
@@ -445,6 +538,29 @@ class KeyboardService : InputMethodService() {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
         )
+        content.addView(panelText(
+            "Toolbar pins — tap a slot, then tap a tool to pin it. " +
+                "On the bar itself, long-press a pin and drag to reorder."
+        ))
+        val slots = rowContainer()
+        repeat(3) { slot ->
+            slots.addView(iconKey(
+                pinIcon(pinAt(slot)), 1f, heightDp = 52,
+                highlight = slot == selectedPinSlot
+            ) {
+                selectedPinSlot = slot
+                render()
+            })
+        }
+        content.addView(slots)
+        val tools = rowContainer()
+        for (tool in pinTools) {
+            tools.addView(iconKey(pinIcon(tool), 1f, heightDp = 52, transparent = true) {
+                setPin(selectedPinSlot, tool)
+                render()
+            })
+        }
+        content.addView(tools)
         if (voiceStatus.isNotEmpty()) {
             content.addView(panelText(voiceStatus))
             voiceStatus = ""
@@ -1159,6 +1275,7 @@ class KeyboardService : InputMethodService() {
             return
         }
         currentInputConnection?.commitText(text, 1)
+        lastEndedWord = text in listOf(" ", ".", ",", "!", "?")
         currentWord = when {
             text.length == 1 && (text[0].isLetter() || text[0].code in 0x0980..0x09FF) ->
                 currentWord + text
