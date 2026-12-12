@@ -58,6 +58,9 @@ class KeyboardService : InputMethodService() {
     )
 
     private var shifted = false
+    private var capsLock = false
+    private var lastShiftTap = 0L
+    private var gifTyping = false
     private var symbols = 0 // 0 = letters, 1 = ?123 page, 2 = =< page (Gboard)
     // Only English is bundled. Other languages are downloaded packs;
     // this toggles between bundled English and the active downloaded pack.
@@ -111,6 +114,8 @@ class KeyboardService : InputMethodService() {
     override fun onStartInputView(info: android.view.inputmethod.EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         shifted = false
+        capsLock = false
+        gifTyping = false
         symbols = 0
         panel = Panel.NONE
         captureClip()
@@ -153,6 +158,7 @@ class KeyboardService : InputMethodService() {
         view.setBackgroundColor(theme().bg)
         view.removeAllViews()
         view.addView(topBar())
+        if (gifTyping) view.addView(gifSearchBar())
         if (panel != Panel.NONE) {
             view.addView(panelView())
             view.addView(bottomRow())
@@ -170,7 +176,7 @@ class KeyboardService : InputMethodService() {
                 view.addView(symbolThirdRow("?123", listOf("%", "©", "®", "™", "✓", "[", "]")))
             }
             else -> {
-                if (prefBool("number_row", true)) {
+                if (prefBool("number_row", false)) {
                     view.addView(row(
                         if (isBangla()) listOf("১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯", "০")
                         else listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
@@ -426,7 +432,7 @@ class KeyboardService : InputMethodService() {
                     .edit().putFloat("kb_scale", next).apply()
                 render()
             },
-            toggleOption("Number row", "number_row", true)
+            toggleOption("Number row", "number_row", false)
         )
         optionRow(
             toggleOption("Suggestions", "suggestions", true),
@@ -457,7 +463,7 @@ class KeyboardService : InputMethodService() {
                 ).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
             })
         }
-        toggle("Number row", "number_row", true)
+        toggle("Number row", "number_row", false)
         toggle("Word suggestions", "suggestions", true)
         toggle("Key popup", "key_popup", true)
         content.addView(panelText("Keyboard size"))
@@ -648,10 +654,51 @@ class KeyboardService : InputMethodService() {
         }
     }
 
+    /** Search bar shown above the MAIN keyboard while typing a GIF query. */
+    private fun gifSearchBar(): LinearLayout {
+        val bar = rowContainer()
+        bar.addView(iconKey(R.drawable.ic_search, 0.8f, heightDp = 46, transparent = true) {
+            finishGifSearch()
+        })
+        bar.addView(key(
+            if (gifQuery.isEmpty()) "Search Tenor GIFs…" else gifQuery,
+            4f, heightDp = 46, transparent = true
+        ) { })
+        bar.addView(key("Search", 1.4f, heightDp = 46) { finishGifSearch() })
+        bar.addView(key("✕", 0.8f, heightDp = 46, transparent = true) {
+            gifTyping = false
+            panel = Panel.EMOJI
+            emojiTabGif = true
+            render()
+        })
+        return bar
+    }
+
+    private fun finishGifSearch() {
+        gifTyping = false
+        panel = Panel.EMOJI
+        emojiTabGif = true
+        searchTenor()
+    }
+
     private fun fillGifSearch(content: LinearLayout) {
-        content.addView(panelText(
-            if (gifQuery.isEmpty()) gifStatus else "Search: $gifQuery"
-        ))
+        // Only a search icon/bar here. Tapping it opens the MAIN keyboard
+        // to type the query — no separate mini keyboard.
+        val bar = rowContainer()
+        bar.addView(iconKey(R.drawable.ic_search, 0.9f, heightDp = 50, transparent = true) {
+            gifTyping = true
+            panel = Panel.NONE
+            render()
+        })
+        bar.addView(key(
+            if (gifQuery.isEmpty()) gifStatus else gifQuery,
+            5f, heightDp = 50, transparent = true
+        ) {
+            gifTyping = true
+            panel = Panel.NONE
+            render()
+        })
+        content.addView(bar)
         // Tenor results grid (preview images, tap to send the GIF)
         gifResults.chunked(4).forEach { chunk ->
             val layout = rowContainer()
@@ -680,28 +727,6 @@ class KeyboardService : InputMethodService() {
             }
             content.addView(layout)
         }
-        // Mini search keyboard: typing here edits the Tenor query
-        for (letters in listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")) {
-            val layout = rowContainer()
-            for (c in letters) {
-                layout.addView(key(c.toString(), 1f, heightDp = 44) {
-                    gifQuery += c
-                    render()
-                })
-            }
-            content.addView(layout)
-        }
-        val actions = rowContainer()
-        actions.addView(key("⌫", 1f, heightDp = 46) {
-            gifQuery = gifQuery.dropLast(1)
-            render()
-        })
-        actions.addView(key("space", 2f, heightDp = 46) {
-            gifQuery += " "
-            render()
-        })
-        actions.addView(key("Search Tenor", 2f, heightDp = 46) { searchTenor() })
-        content.addView(actions)
     }
 
     private fun searchTenor() {
@@ -847,15 +872,29 @@ class KeyboardService : InputMethodService() {
 
     private fun thirdRow(labels: List<String>): LinearLayout {
         val layout = rowContainer()
-        layout.addView(iconKey(R.drawable.ic_shift, 1.5f) {
-            shifted = !shifted
+        layout.addView(iconKey(
+            R.drawable.ic_shift, 1.5f,
+            highlight = capsLock || shifted
+        ) {
+            val now = System.currentTimeMillis()
+            if (now - lastShiftTap < 350) {
+                // Double tap: caps lock, like Gboard
+                capsLock = !capsLock
+                shifted = capsLock
+            } else if (capsLock) {
+                capsLock = false
+                shifted = false
+            } else {
+                shifted = !shifted
+            }
+            lastShiftTap = now
             render()
         })
         for (label in labels) {
             if (layout().type != "avro" && isBangla()) {
                 layout.addView(key(displayLabel(label), 1f) {
                     commit(label)
-                    if (shifted) {
+                    if (shifted && !capsLock) {
                         shifted = false
                         render()
                     }
@@ -911,7 +950,7 @@ class KeyboardService : InputMethodService() {
             } else {
                 layout.addView(key(displayLabel(label), 1f) {
                     commit(label)
-                    if (isBangla() && shifted) {
+                    if (isBangla() && shifted && !capsLock) {
                         shifted = false
                         render()
                     }
@@ -940,14 +979,14 @@ class KeyboardService : InputMethodService() {
         if (layout().type == "avro") {
             avroBuffer += if (shifted) letter.uppercase() else letter
             currentInputConnection?.setComposingText(Avro.convert(avroBuffer), 1)
-            if (shifted) {
+            if (shifted && !capsLock) {
                 shifted = false
                 render()
             }
             return
         }
-        commit(if (shifted) letter.uppercase() else letter)
-        if (shifted) {
+        commit(if (shifted || capsLock) letter.uppercase() else letter)
+        if (shifted && !capsLock) {
             shifted = false
             render()
         }
@@ -984,6 +1023,7 @@ class KeyboardService : InputMethodService() {
         heightDp: Int = 50,
         transparent: Boolean = false,
         iconPaddingDp: Int = 9,
+        highlight: Boolean = false,
         action: () -> Unit
     ): ImageButton {
         val theme = theme()
@@ -994,7 +1034,8 @@ class KeyboardService : InputMethodService() {
             setPadding(dp(iconPaddingDp), dp(iconPaddingDp), dp(iconPaddingDp), dp(iconPaddingDp))
             background = if (transparent) null else GradientDrawable().apply {
                 cornerRadius = dp(7).toFloat()
-                setColor(theme.key)
+                setColor(if (highlight) theme.bg else theme.key)
+                if (highlight) setStroke(dp(2), theme.text)
             }
             layoutParams = LinearLayout.LayoutParams(0, scaledDp(heightDp), weight).apply {
                 setMargins(dp(1), dp(2), dp(1), dp(2))
@@ -1105,6 +1146,11 @@ class KeyboardService : InputMethodService() {
     }
 
     private fun commit(text: String) {
+        if (gifTyping) {
+            gifQuery += text
+            render()
+            return
+        }
         if (avroBuffer.isNotEmpty() && text == " ") {
             currentInputConnection?.commitText(Avro.convert(avroBuffer) + " ", 1)
             avroBuffer = ""
@@ -1122,6 +1168,11 @@ class KeyboardService : InputMethodService() {
     }
 
     private fun backspace() {
+        if (gifTyping) {
+            gifQuery = gifQuery.dropLast(1)
+            render()
+            return
+        }
         currentInputConnection?.deleteSurroundingText(1, 0)
         if (avroBuffer.isNotEmpty()) {
             avroBuffer = avroBuffer.dropLast(1)
@@ -1132,6 +1183,10 @@ class KeyboardService : InputMethodService() {
     }
 
     private fun enter() {
+        if (gifTyping) {
+            finishGifSearch()
+            return
+        }
         val ic = currentInputConnection ?: return
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
