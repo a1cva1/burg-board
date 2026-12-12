@@ -1,0 +1,968 @@
+package app.newkeyboard
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.net.Uri
+import android.view.inputmethod.InputContentInfo
+import android.graphics.drawable.GradientDrawable
+import android.inputmethodservice.InputMethodService
+import android.content.Intent
+import android.content.res.Configuration
+import android.os.Bundle
+import android.os.Handler
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.os.Looper
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.widget.Button
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import org.json.JSONArray
+import java.net.URL
+import java.net.URLEncoder
+import javax.net.ssl.HttpsURLConnection
+
+/**
+ * From-scratch full-feature keyboard.
+ * Panels: clipboard, text editing, themes, emoji, GIF, Translate.
+ * Letter rows come from Layouts (GitHub-downloaded JSON, cached, with a
+ * bundled fallback). Bangla engine plugs into [onLetter] once its mode
+ * is chosen — see README.
+ */
+class KeyboardService : InputMethodService() {
+
+    private enum class Panel { NONE, CLIPBOARD, EDIT, THEME, EMOJI, GIF, TRANSLATE, SETTINGS }
+
+    private data class Theme(val name: String, val bg: Int, val key: Int, val text: Int)
+
+    // Default theme is White. User can change it in Settings, including
+    // System (follows the phone's light/dark mode). No theme icon on the strip.
+    private val whiteTheme = Theme("White", Color.parseColor("#F1F3F4"), Color.WHITE, Color.parseColor("#3C4043"))
+    private val darkTheme = Theme("Dark", Color.parseColor("#232528"), Color.parseColor("#34373B"), Color.parseColor("#C9CCD1"))
+    private val themes = listOf(
+        whiteTheme,
+        darkTheme,
+        Theme("Ocean", Color.parseColor("#0D2B45"), Color.parseColor("#14507E"), Color.parseColor("#D3E3F2")),
+        Theme("Forest", Color.parseColor("#12291C"), Color.parseColor("#1E4D33"), Color.parseColor("#CFE8D8")),
+        Theme("Rose", Color.parseColor("#33141F"), Color.parseColor("#5C2438"), Color.parseColor("#F2D3DE"))
+    )
+
+    private var shifted = false
+    private var symbols = 0 // 0 = letters, 1 = ?123 page, 2 = =< page (Gboard)
+    // Only English is bundled. Other languages are downloaded packs;
+    // this toggles between bundled English and the active downloaded pack.
+    private var usePack = false
+    private var avroBuffer = ""
+    private var emojiTabGif = false
+    private var gifQuery = ""
+    private var gifStatus = "Search Tenor GIFs"
+    private var gifResults: List<Pair<String, String>> = emptyList()
+    private var selecting = false
+    private var panel = Panel.NONE
+    private var root: LinearLayout? = null
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var currentWord = ""
+    private var menuOpen = false
+    private var voiceStatus = ""
+    private val suggestionButtons = mutableListOf<Button>()
+
+    private var translateTarget = "bn" // bn or en
+    private var translateResult = ""
+    private var translateStatus = "Select text (or copy something), then tap Translate."
+
+    private val clipboard: ClipboardManager
+        get() = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener { captureClip() }
+
+    override fun onCreate() {
+        super.onCreate()
+        clipboard.addPrimaryClipChangedListener(clipListener)
+    }
+
+    override fun onDestroy() {
+        clipboard.removePrimaryClipChangedListener(clipListener)
+        super.onDestroy()
+    }
+
+    override fun onCreateInputView(): View {
+        val view = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(6), dp(4), dp(8))
+        }
+        root = view
+        render()
+        return view
+    }
+
+    override fun onStartInputView(info: android.view.inputmethod.EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        shifted = false
+        symbols = 0
+        panel = Panel.NONE
+        captureClip()
+        render()
+    }
+
+    private fun theme(): Theme {
+        val mode = getSharedPreferences(Layouts.PREFS, MODE_PRIVATE)
+            .getString("theme_mode", "White") ?: "White"
+        if (mode == "System") {
+            val night = resources.configuration.uiMode and
+                Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+            return if (night) darkTheme else whiteTheme
+        }
+        return themes.firstOrNull { it.name == mode } ?: whiteTheme
+    }
+
+    private fun layout(): Layouts.Layout =
+        if (usePack) Layouts.activePack(this) ?: Layouts.bundledEnglish
+        else Layouts.bundledEnglish
+
+    private fun isBangla(): Boolean = layout().id.startsWith("bn")
+
+    private fun prefBool(key: String, default: Boolean): Boolean =
+        getSharedPreferences(Layouts.PREFS, MODE_PRIVATE).getBoolean(key, default)
+
+    private fun setPrefBool(key: String, value: Boolean) {
+        getSharedPreferences(Layouts.PREFS, MODE_PRIVATE).edit().putBoolean(key, value).apply()
+    }
+
+    // ---------- rendering ----------
+
+    private fun render() {
+        val view = root ?: return
+        view.setBackgroundColor(theme().bg)
+        view.removeAllViews()
+        view.addView(topBar())
+        if (menuOpen) view.addView(menuRow())
+        if (panel != Panel.NONE) {
+            view.addView(panelView())
+            view.addView(bottomRow())
+            return
+        }
+        when (symbols) {
+            1 -> { // Gboard ?123 page, key for key
+                view.addView(row(listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")))
+                view.addView(row(listOf("@", "#", "\$", "_", "&", "-", "+", "(", ")", "/")))
+                view.addView(symbolThirdRow("=<", listOf("*", "\"", "'", ":", ";", "!", "?")))
+            }
+            2 -> { // Gboard =< page, key for key
+                view.addView(row(listOf("~", "`", "|", "•", "√", "π", "÷", "×", "§", "Δ")))
+                view.addView(row(listOf("£", "¢", "€", "¥", "^", "°", "=", "{", "}", "\\")))
+                view.addView(symbolThirdRow("?123", listOf("%", "©", "®", "™", "✓", "[", "]")))
+            }
+            else -> {
+                if (prefBool("number_row", true)) {
+                    view.addView(row(
+                        if (isBangla()) listOf("১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯", "০")
+                        else listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
+                    ))
+                }
+                val current = layout()
+                val rows = if (shifted && current.shiftRows.isNotEmpty()) {
+                    current.shiftRows
+                } else {
+                    current.rows
+                }
+                rows.dropLast(1).forEachIndexed { index, labels ->
+                    view.addView(row(labels, weightPad = if (index == 1) 0.5f else 0f))
+                }
+                view.addView(thirdRow(rows.last()))
+            }
+        }
+        view.addView(bottomRow())
+    }
+
+    /**
+     * One top bar, like Gboard: menu toggle on the left (language globe
+     * lives inside the menu),
+     * word suggestions in the SAME bar (no separate suggestion bar),
+     * voice typing mic on the right. Feature options stay hidden until
+     * the menu is toggled open.
+     */
+    private fun topBar(): LinearLayout {
+        val layout = rowContainer()
+        layout.addView(iconKey(R.drawable.ic_menu, 0.8f, heightDp = 46, transparent = true) {
+            menuOpen = !menuOpen
+            render()
+        })
+        suggestionButtons.clear()
+        if (prefBool("suggestions", true)) {
+            repeat(3) {
+                val button = key("", 1.6f, heightDp = 46, transparent = true) { }
+                button.setOnClickListener {
+                    val word = button.text.toString()
+                    if (word.isNotBlank()) {
+                        if (currentWord.isNotEmpty()) {
+                            currentInputConnection
+                                ?.deleteSurroundingText(currentWord.length, 0)
+                        }
+                        currentWord = ""
+                        commit("$word ")
+                    }
+                }
+                suggestionButtons.add(button)
+                layout.addView(button)
+            }
+            updateSuggestions()
+        } else {
+            layout.addView(spacer(4.8f))
+        }
+        layout.addView(iconKey(R.drawable.ic_mic, 0.8f, heightDp = 46, transparent = true) {
+            startVoiceTyping()
+        })
+        return layout
+    }
+
+    /** Feature options, shown only while the menu toggle is open. */
+    private fun menuRow(): LinearLayout {
+        val layout = rowContainer()
+        if (voiceStatus.isNotEmpty()) {
+            layout.addView(key(voiceStatus, 4f, heightDp = 46, transparent = true) { })
+            return layout
+        }
+        fun tool(icon: Int, target: Panel) {
+            layout.addView(iconKey(icon, 1f, heightDp = 46, transparent = true) {
+                panel = if (panel == target) Panel.NONE else target
+                if (panel == Panel.CLIPBOARD) captureClip()
+                render()
+            })
+        }
+        layout.addView(iconKey(R.drawable.ic_globe, 1f, heightDp = 46, transparent = true) {
+            if (Layouts.activePack(this) == null) {
+                voiceStatus = "Only English is built in. Download a language pack in the app."
+            } else {
+                usePack = !usePack
+                avroBuffer = ""
+            }
+            currentWord = ""
+            render()
+        })
+        tool(R.drawable.ic_clipboard, Panel.CLIPBOARD)
+        tool(R.drawable.ic_edit, Panel.EDIT)
+        tool(R.drawable.ic_translate, Panel.TRANSLATE)
+        tool(R.drawable.ic_settings, Panel.SETTINGS)
+        return layout
+    }
+
+    private fun startVoiceTyping() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            voiceStatus = "Voice typing not available on this phone"
+            menuOpen = true
+            render()
+            return
+        }
+        voiceStatus = "Listening… speak now"
+        menuOpen = true
+        render()
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onResults(results: Bundle?) {
+                val text = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull().orEmpty()
+                if (text.isNotBlank()) commit("$text ")
+                voiceStatus = ""
+                recognizer.destroy()
+                render()
+            }
+            override fun onError(error: Int) {
+                voiceStatus = "Voice typing failed. Check mic permission in the app."
+                recognizer.destroy()
+                render()
+            }
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (isBangla()) "bn-BD" else "en-US")
+        }
+        recognizer.startListening(intent)
+    }
+
+    private fun updateSuggestions() {
+        if (suggestionButtons.isEmpty()) return
+        val dictionary = if (isBangla()) banglaWords else englishWords
+        val prefix = currentWord.lowercase()
+        val matches = if (prefix.isEmpty()) {
+            dictionary.take(3)
+        } else {
+            dictionary.filter { it.lowercase().startsWith(prefix) && it.lowercase() != prefix }
+                .take(3)
+        }
+        val shown = (matches + listOf(currentWord).filter { it.isNotEmpty() }).distinct().take(3)
+        suggestionButtons.forEachIndexed { index, button ->
+            button.text = shown.getOrElse(index) { "" }
+        }
+    }
+
+    private fun panelView(): View {
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        when (panel) {
+            Panel.CLIPBOARD -> fillClipboard(content)
+            Panel.EDIT -> fillEdit(content)
+            Panel.THEME -> fillTheme(content)
+            Panel.EMOJI, Panel.GIF -> fillEmojiGifSection(content)
+            Panel.TRANSLATE -> fillTranslate(content)
+            Panel.SETTINGS -> fillSettings(content)
+            Panel.NONE -> Unit
+        }
+        return ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(224)
+            )
+            addView(content)
+        }
+    }
+
+    private fun panelText(text: String): TextView = TextView(this).apply {
+        this.text = text
+        setTextColor(theme().text)
+        textSize = 15f
+        setPadding(dp(12), dp(12), dp(12), dp(12))
+    }
+
+    private fun fillSettings(content: LinearLayout) {
+        fun toggle(label: String, prefKey: String, default: Boolean) {
+            val on = prefBool(prefKey, default)
+            content.addView(key("$label: ${if (on) "ON" else "OFF"}", 1f, heightDp = 52) {
+                setPrefBool(prefKey, !on)
+                render()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(52)
+                ).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+            })
+        }
+        toggle("Number row", "number_row", true)
+        toggle("Word suggestions", "suggestions", true)
+        content.addView(key("Theme", 1f, heightDp = 52) {
+            panel = Panel.THEME
+            render()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(52)
+            ).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+        })
+    }
+
+    // ---------- clipboard ----------
+
+    private fun captureClip() {
+        val text = clipboard.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(this)?.toString()
+            ?.takeIf { it.isNotBlank() } ?: return
+        val history = clipHistory().toMutableList()
+        history.remove(text)
+        history.add(0, text)
+        saveClipHistory(history.take(30))
+    }
+
+    private fun clipHistory(): List<String> {
+        val raw = getSharedPreferences(Layouts.PREFS, MODE_PRIVATE)
+            .getString("clip_history", "[]") ?: "[]"
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { array.getString(it) }
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveClipHistory(items: List<String>) {
+        getSharedPreferences(Layouts.PREFS, MODE_PRIVATE).edit()
+            .putString("clip_history", JSONArray(items).toString()).apply()
+    }
+
+    private fun fillClipboard(content: LinearLayout) {
+        val history = clipHistory()
+        if (history.isEmpty()) {
+            content.addView(panelText("Clipboard is empty. Copy something and it will show here."))
+            return
+        }
+        for (item in history) {
+            content.addView(key(item.replace("\n", " ").take(60), 1f, heightDp = 48) {
+                commit(item)
+                panel = Panel.NONE
+                render()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+                ).apply { setMargins(dp(3), dp(4), dp(3), dp(4)) }
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                setPadding(dp(12), 0, dp(12), 0)
+            })
+        }
+        content.addView(key("Clear clipboard history", 1f, heightDp = 48) {
+            saveClipHistory(emptyList())
+            clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+            render()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+            ).apply { setMargins(dp(3), dp(4), dp(3), dp(4)) }
+        })
+    }
+
+    // ---------- text editing ----------
+
+    private fun fillEdit(content: LinearLayout) {
+        val arrows = rowContainer()
+        arrows.addView(key("←", 1f) { moveCursor(KeyEvent.KEYCODE_DPAD_LEFT) })
+        arrows.addView(key("↑", 1f) { moveCursor(KeyEvent.KEYCODE_DPAD_UP) })
+        arrows.addView(key("↓", 1f) { moveCursor(KeyEvent.KEYCODE_DPAD_DOWN) })
+        arrows.addView(key("→", 1f) { moveCursor(KeyEvent.KEYCODE_DPAD_RIGHT) })
+        content.addView(arrows)
+
+        val actions = rowContainer()
+        actions.addView(key(if (selecting) "Select: ON" else "Select: OFF", 1.4f) {
+            selecting = !selecting
+            render()
+        })
+        actions.addView(key("Copy", 1f) { contextAction(android.R.id.copy) })
+        actions.addView(key("Cut", 1f) { contextAction(android.R.id.cut) })
+        actions.addView(key("Paste", 1f) { contextAction(android.R.id.paste) })
+        content.addView(actions)
+
+        val more = rowContainer()
+        more.addView(key("Select all", 1f) { contextAction(android.R.id.selectAll) })
+        more.addView(key("Delete", 1f) { backspace() })
+        more.addView(key("Enter", 1f) { enter() })
+        content.addView(more)
+    }
+
+    private fun moveCursor(keyCode: Int) {
+        val ic = currentInputConnection ?: return
+        val meta = if (selecting) KeyEvent.META_SHIFT_ON else 0
+        ic.sendKeyEvent(KeyEvent(0, 0, KeyEvent.ACTION_DOWN, keyCode, 0, meta))
+        ic.sendKeyEvent(KeyEvent(0, 0, KeyEvent.ACTION_UP, keyCode, 0, meta))
+    }
+
+    private fun contextAction(action: Int) {
+        currentInputConnection?.performContextMenuAction(action)
+    }
+
+    // ---------- themes ----------
+
+    private fun fillTheme(content: LinearLayout) {
+        val current = getSharedPreferences(Layouts.PREFS, MODE_PRIVATE)
+            .getString("theme_mode", "White")
+        for (mode in listOf("White", "Dark", "System", "Ocean", "Forest", "Rose")) {
+            content.addView(key(
+                if (mode == current) "$mode ✓" else mode, 1f, heightDp = 52
+            ) {
+                getSharedPreferences(Layouts.PREFS, MODE_PRIVATE)
+                    .edit().putString("theme_mode", mode).apply()
+                render()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(52)
+                ).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+            })
+        }
+    }
+
+    // ---------- emoji ----------
+
+    /**
+     * Emoji/GIF section like Gboard: opened from the emoji key left of the
+     * spacebar, with Emoji | GIF tabs. GIF search is Tenor (same as Gboard).
+     */
+    private fun fillEmojiGifSection(content: LinearLayout) {
+        val tabs = rowContainer()
+        tabs.addView(key(if (!emojiTabGif) "Emoji ✓" else "Emoji", 1f, heightDp = 46, transparent = true) {
+            emojiTabGif = false
+            render()
+        })
+        tabs.addView(key(if (emojiTabGif) "GIF ✓" else "GIF", 1f, heightDp = 46, transparent = true) {
+            emojiTabGif = true
+            render()
+        })
+        content.addView(tabs)
+        if (!emojiTabGif) {
+            fillEmojiGrid(content)
+        } else {
+            fillGifSearch(content)
+        }
+    }
+
+    private fun fillEmojiGrid(content: LinearLayout) {
+        val emojis = listOf(
+            "😀", "😁", "😂", "🤣", "😊", "😍", "😘", "😎",
+            "🤔", "😴", "😭", "😡", "🥳", "😇", "🙏", "👍",
+            "👎", "👏", "🔥", "❤️", "💔", "✨", "🎉", "💯",
+            "👀", "🙌", "💪", "🤝", "👌", "✌️", "🫶", "😅",
+            "🥲", "😉", "🤗", "😐", "🙄", "😬", "🤯", "🥰",
+            "🌙", "⭐", "☀️", "🌧️", "🍕", "☕", "⚽", "🎮"
+        )
+        emojis.chunked(8).forEach { chunk ->
+            val layout = rowContainer()
+            for (emoji in chunk) {
+                layout.addView(key(emoji, 1f, heightDp = 48) { commit(emoji) })
+            }
+            content.addView(layout)
+        }
+    }
+
+    private fun fillGifSearch(content: LinearLayout) {
+        content.addView(panelText(
+            if (gifQuery.isEmpty()) gifStatus else "Search: $gifQuery"
+        ))
+        // Tenor results grid (preview images, tap to send the GIF)
+        gifResults.chunked(4).forEach { chunk ->
+            val layout = rowContainer()
+            for ((previewUrl, gifUrl) in chunk) {
+                val button = ImageButton(this).apply {
+                    scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(8).toFloat()
+                        setColor(theme().key)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(0, dp(84), 1f).apply {
+                        setMargins(dp(3), dp(3), dp(3), dp(3))
+                    }
+                    setOnClickListener { sendGif(gifUrl) }
+                }
+                layout.addView(button)
+                Thread {
+                    try {
+                        val bytes = URL(previewUrl).openStream().use { it.readBytes() }
+                        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        handler.post { button.setImageBitmap(bitmap) }
+                    } catch (e: Exception) {
+                        // preview failed; button stays blank
+                    }
+                }.start()
+            }
+            content.addView(layout)
+        }
+        // Mini search keyboard: typing here edits the Tenor query
+        for (letters in listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")) {
+            val layout = rowContainer()
+            for (c in letters) {
+                layout.addView(key(c.toString(), 1f, heightDp = 44) {
+                    gifQuery += c
+                    render()
+                })
+            }
+            content.addView(layout)
+        }
+        val actions = rowContainer()
+        actions.addView(key("⌫", 1f, heightDp = 46) {
+            gifQuery = gifQuery.dropLast(1)
+            render()
+        })
+        actions.addView(key("space", 2f, heightDp = 46) {
+            gifQuery += " "
+            render()
+        })
+        actions.addView(key("Search Tenor", 2f, heightDp = 46) { searchTenor() })
+        content.addView(actions)
+    }
+
+    private fun searchTenor() {
+        val apiKey = getSharedPreferences(Layouts.PREFS, MODE_PRIVATE)
+            .getString(Layouts.KEY_TENOR_KEY, "").orEmpty()
+        if (apiKey.isBlank()) {
+            gifStatus = "Add your Tenor API key in the app first (free from Google Cloud)."
+            render()
+            return
+        }
+        if (gifQuery.isBlank()) return
+        gifStatus = "Searching Tenor…"
+        render()
+        val query = URLEncoder.encode(gifQuery.trim(), "UTF-8")
+        Thread {
+            val results = try {
+                val url = "https://tenor.googleapis.com/v2/search?q=$query" +
+                    "&key=$apiKey&client_key=burg_board&limit=12&media_filter=tinygif,gif"
+                val connection = URL(url).openConnection() as HttpsURLConnection
+                connection.connectTimeout = 10_000
+                connection.readTimeout = 10_000
+                val body = connection.inputStream.bufferedReader().use { it.readText() }
+                val items = org.json.JSONObject(body).getJSONArray("results")
+                List(items.length()) { i ->
+                    val formats = items.getJSONObject(i).getJSONObject("media_formats")
+                    Pair(
+                        formats.getJSONObject("tinygif").getString("url"),
+                        formats.getJSONObject("gif").getString("url")
+                    )
+                }
+            } catch (e: Exception) {
+                emptyList()
+            }
+            handler.post {
+                gifResults = results
+                gifStatus = if (results.isEmpty()) {
+                    "No GIFs found. Check the Tenor key / internet."
+                } else {
+                    "Tap a GIF to send it"
+                }
+                render()
+            }
+        }.start()
+    }
+
+    private fun sendGif(gifUrl: String) {
+        Thread {
+            try {
+                val file = java.io.File(cacheDir, "shared-${System.currentTimeMillis()}.gif")
+                URL(gifUrl).openStream().use { input ->
+                    file.outputStream().use { input.copyTo(it) }
+                }
+                val uri = Uri.parse("content://app.newkeyboard.gifprovider/${file.name}")
+                val info = InputContentInfo(uri, android.content.ClipDescription("GIF", arrayOf("image/gif")), null)
+                handler.post {
+                    val sent = currentInputConnection?.commitContent(
+                        info,
+                        android.view.inputmethod.InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
+                        null
+                    ) ?: false
+                    if (!sent) {
+                        gifStatus = "This app does not accept GIFs here."
+                        render()
+                    }
+                }
+            } catch (e: Exception) {
+                handler.post {
+                    gifStatus = "GIF download failed."
+                    render()
+                }
+            }
+        }.start()
+    }
+
+    // ---------- translate ----------
+
+    private fun fillTranslate(content: LinearLayout) {
+        content.addView(panelText(translateStatus))
+        if (translateResult.isNotEmpty()) {
+            content.addView(panelText(translateResult))
+        }
+        val actions = rowContainer()
+        actions.addView(key(
+            if (translateTarget == "bn") "→ বাংলা" else "→ English", 1f
+        ) {
+            translateTarget = if (translateTarget == "bn") "en" else "bn"
+            render()
+        })
+        actions.addView(key("Translate", 1.4f) { runTranslate() })
+        actions.addView(key("Insert result", 1.4f) {
+            if (translateResult.isNotEmpty()) {
+                commit(translateResult)
+                panel = Panel.NONE
+                render()
+            }
+        })
+        content.addView(actions)
+    }
+
+    private fun runTranslate() {
+        val selected = currentInputConnection?.getSelectedText(0)?.toString()
+        val source = selected?.takeIf { it.isNotBlank() }
+            ?: clipHistory().firstOrNull()
+        if (source.isNullOrBlank()) {
+            translateStatus = "Nothing to translate. Select text or copy something first."
+            render()
+            return
+        }
+        translateStatus = "Translating…"
+        render()
+        val target = translateTarget
+        Thread {
+            val result = try {
+                val query = URLEncoder.encode(source, "UTF-8")
+                val url = "https://translate.googleapis.com/translate_a/single" +
+                    "?client=gtx&sl=auto&tl=$target&dt=t&q=$query"
+                val connection = URL(url).openConnection() as HttpsURLConnection
+                connection.connectTimeout = 10_000
+                connection.readTimeout = 10_000
+                val body = connection.inputStream.bufferedReader().use { it.readText() }
+                val segments = JSONArray(body).getJSONArray(0)
+                buildString {
+                    for (i in 0 until segments.length()) {
+                        append(segments.getJSONArray(i).optString(0))
+                    }
+                }
+            } catch (e: Exception) {
+                ""
+            }
+            handler.post {
+                if (result.isBlank()) {
+                    translateStatus = "Translation failed. Check internet and try again."
+                } else {
+                    translateStatus = "Done:"
+                    translateResult = result
+                }
+                render()
+            }
+        }.start()
+    }
+
+    // ---------- letter rows ----------
+
+    private fun thirdRow(labels: List<String>): LinearLayout {
+        val layout = rowContainer()
+        layout.addView(iconKey(R.drawable.ic_shift, 1.5f) {
+            shifted = !shifted
+            render()
+        })
+        for (label in labels) {
+            if (layout().type != "avro" && isBangla()) {
+                layout.addView(key(displayLabel(label), 1f) {
+                    commit(label)
+                    if (shifted) {
+                        shifted = false
+                        render()
+                    }
+                })
+            } else {
+                layout.addView(letterKey(label))
+            }
+        }
+        layout.addView(backspaceKey(1.5f))
+        return layout
+    }
+
+    private fun symbolThirdRow(toggleLabel: String, labels: List<String>): LinearLayout {
+        val layout = rowContainer()
+        layout.addView(key(toggleLabel, 1.5f) {
+            symbols = if (symbols == 1) 2 else 1
+            render()
+        })
+        for (label in labels) {
+            layout.addView(key(label, 1f) { commit(label) })
+        }
+        layout.addView(backspaceKey(1.5f))
+        return layout
+    }
+
+    /** Bottom row: ?123 , emoji [spacebar dead centre] . enter.
+     *  Emoji icon sits left of the spacebar like Gboard; weights keep
+     *  the spacebar centred. Emoji key opens the emoji/GIF section. */
+    private fun bottomRow(): LinearLayout {
+        val layout = rowContainer()
+        layout.addView(key(if (symbols == 0) "?123" else "ABC", 1.0f) {
+            symbols = if (symbols == 0) 1 else 0
+            panel = Panel.NONE
+            render()
+        })
+        layout.addView(key(",", 0.75f) { commit(",") })
+        layout.addView(iconKey(R.drawable.ic_emoji, 0.75f) {
+            panel = if (panel == Panel.EMOJI) Panel.NONE else Panel.EMOJI
+            render()
+        })
+        layout.addView(key(layout().name, 3.8f) { commit(" ") })
+        layout.addView(key(".", 0.75f) { commit(".") })
+        layout.addView(iconKey(R.drawable.ic_enter, 1.75f) { enter() })
+        return layout
+    }
+
+    private fun row(labels: List<String>, weightPad: Float = 0f): LinearLayout {
+        val layout = rowContainer()
+        if (weightPad > 0f) layout.addView(spacer(weightPad))
+        for (label in labels) {
+            if (!isBangla() && label.length == 1 && label[0].isLetter()) {
+                layout.addView(letterKey(label))
+            } else {
+                layout.addView(key(displayLabel(label), 1f) {
+                    commit(label)
+                    if (isBangla() && shifted) {
+                        shifted = false
+                        render()
+                    }
+                })
+            }
+        }
+        if (weightPad > 0f) layout.addView(spacer(weightPad))
+        return layout
+    }
+
+    /** Vowel signs look broken alone on a key; show the full vowel like
+     *  Gboard does, but still commit the sign itself. */
+    private fun displayLabel(label: String): String = when (label) {
+        "ৃ" -> "ঋ"; "ু" -> "উ"; "ি" -> "ই"; "া" -> "আ"; "ো" -> "ও"; "ে" -> "এ"
+        "ূ" -> "ঊ"; "ী" -> "ঈ"; "ৌ" -> "ঔ"; "ৈ" -> "ঐ"
+        else -> label
+    }
+
+    private fun letterKey(letter: String): Button {
+        val shown = if (shifted) letter.uppercase() else letter
+        return key(shown, 1f) { onLetter(letter) }
+    }
+
+    /** Single entry point for letters — the Bangla engine will hook in here. */
+    private fun onLetter(letter: String) {
+        if (layout().type == "avro") {
+            avroBuffer += if (shifted) letter.uppercase() else letter
+            currentInputConnection?.setComposingText(Avro.convert(avroBuffer), 1)
+            if (shifted) {
+                shifted = false
+                render()
+            }
+            return
+        }
+        commit(if (shifted) letter.uppercase() else letter)
+        if (shifted) {
+            shifted = false
+            render()
+        }
+    }
+
+    private fun backspaceKey(weight: Float): ImageButton {
+        val button = iconKey(R.drawable.ic_backspace, weight) { backspace() }
+        var repeating: Runnable? = null
+        button.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    val runnable = object : Runnable {
+                        override fun run() {
+                            backspace()
+                            handler.postDelayed(this, 50)
+                        }
+                    }
+                    repeating = runnable
+                    handler.postDelayed(runnable, 450)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    repeating?.let { handler.removeCallbacks(it) }
+                    repeating = null
+                }
+            }
+            false // let the normal click (single delete) still fire
+        }
+        return button
+    }
+
+    private fun iconKey(
+        icon: Int,
+        weight: Float,
+        heightDp: Int = 50,
+        transparent: Boolean = false,
+        action: () -> Unit
+    ): ImageButton {
+        val theme = theme()
+        return ImageButton(this).apply {
+            setImageResource(icon)
+            setColorFilter(theme.text)
+            scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = if (transparent) null else GradientDrawable().apply {
+                cornerRadius = dp(7).toFloat()
+                setColor(theme.key)
+            }
+            layoutParams = LinearLayout.LayoutParams(0, dp(heightDp), weight).apply {
+                setMargins(dp(3), dp(4), dp(3), dp(4))
+            }
+            setOnClickListener { action() }
+        }
+    }
+
+    private val englishWords = listOf(
+        "the", "and", "you", "that", "have", "for", "with", "this", "will", "your",
+        "from", "they", "know", "want", "been", "good", "much", "some", "time", "very",
+        "when", "come", "here", "just", "like", "long", "make", "many", "more", "only",
+        "over", "such", "take", "than", "them", "well", "were", "hello", "thanks", "please",
+        "sorry", "today", "tomorrow", "morning", "night", "love", "happy", "keyboard", "phone"
+    )
+    private val banglaWords = listOf(
+        "আমি", "তুমি", "আপনি", "কেমন", "আছো", "ভালো", "ধন্যবাদ", "আজকে", "কালকে", "এখন",
+        "কোথায়", "কেন", "কী", "হ্যাঁ", "না", "ঠিক", "আছে", "হবে", "করো", "যাও",
+        "আসো", "খাবো", "বাংলা", "ঢাকা", "সিলেট", "বন্ধু", "ভাই", "মা", "বাবা", "কাজ"
+    )
+
+    // ---------- primitives ----------
+
+    private fun key(
+        label: String,
+        weight: Float,
+        heightDp: Int = 50,
+        transparent: Boolean = false,
+        action: () -> Unit
+    ): Button {
+        val theme = theme()
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = if (label.length > 2) 14f else 21f
+            setTextColor(theme.text)
+            background = if (transparent) null else GradientDrawable().apply {
+                cornerRadius = dp(7).toFloat()
+                setColor(theme.key)
+            }
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minimumWidth = 0
+            layoutParams = LinearLayout.LayoutParams(0, dp(heightDp), weight).apply {
+                setMargins(dp(3), dp(4), dp(3), dp(4))
+            }
+            setOnClickListener { action() }
+        }
+    }
+
+    private fun rowContainer(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+    }
+
+    private fun spacer(weight: Float): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(0, dp(56), weight)
+    }
+
+    private fun commit(text: String) {
+        if (avroBuffer.isNotEmpty() && text == " ") {
+            currentInputConnection?.commitText(Avro.convert(avroBuffer) + " ", 1)
+            avroBuffer = ""
+            currentWord = ""
+            updateSuggestions()
+            return
+        }
+        currentInputConnection?.commitText(text, 1)
+        currentWord = when {
+            text.length == 1 && (text[0].isLetter() || text[0].code in 0x0980..0x09FF) ->
+                currentWord + text
+            else -> ""
+        }
+        updateSuggestions()
+    }
+
+    private fun backspace() {
+        currentInputConnection?.deleteSurroundingText(1, 0)
+        if (avroBuffer.isNotEmpty()) {
+            avroBuffer = avroBuffer.dropLast(1)
+            currentInputConnection?.setComposingText(Avro.convert(avroBuffer), 1)
+        }
+        if (currentWord.isNotEmpty()) currentWord = currentWord.dropLast(1)
+        updateSuggestions()
+    }
+
+    private fun enter() {
+        val ic = currentInputConnection ?: return
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+}
