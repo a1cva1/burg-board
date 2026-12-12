@@ -76,6 +76,9 @@ class KeyboardService : InputMethodService() {
     private var selecting = false
     private var panel = Panel.NONE
     private var root: LinearLayout? = null
+    private var header: LinearLayout? = null
+    private var body: LinearLayout? = null
+    private var emojiCategory = 0
     private var keyPopup: PopupWindow? = null
     private val handler = Handler(Looper.getMainLooper())
 
@@ -109,6 +112,10 @@ class KeyboardService : InputMethodService() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(2), dp(4), dp(2), dp(6))
         }
+        header = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        view.addView(header)
+        view.addView(body)
         root = view
         render()
         return view
@@ -156,31 +163,42 @@ class KeyboardService : InputMethodService() {
 
     // ---------- rendering ----------
 
-    private fun render() {
+    private fun render() = renderInternal(full = true)
+
+    /** Body-only render: header (toolbar/suggestions) stays untouched,
+     *  so switching ABC/?123 or opening a panel does not blink. */
+    private fun renderBody() = renderInternal(full = false)
+
+    private fun renderInternal(full: Boolean) {
         val view = root ?: return
+        val headerView = header ?: return
+        val bodyView = body ?: return
         view.setBackgroundColor(theme().bg)
-        view.removeAllViews()
-        view.addView(topBar())
-        if (gifTyping) view.addView(gifSearchBar())
+        if (full) {
+            headerView.removeAllViews()
+            headerView.addView(topBar())
+            if (gifTyping) headerView.addView(gifSearchBar())
+        }
+        bodyView.removeAllViews()
         if (panel != Panel.NONE) {
-            view.addView(panelView())
-            view.addView(bottomRow())
+            bodyView.addView(panelView())
+            bodyView.addView(bottomRow())
             return
         }
         when (symbols) {
             1 -> { // Gboard ?123 page, key for key
-                view.addView(row(listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")))
-                view.addView(row(listOf("@", "#", "\$", "_", "&", "-", "+", "(", ")", "/")))
-                view.addView(symbolThirdRow("=<", listOf("*", "\"", "'", ":", ";", "!", "?")))
+                bodyView.addView(row(listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")))
+                bodyView.addView(row(listOf("@", "#", "\$", "_", "&", "-", "+", "(", ")", "/")))
+                bodyView.addView(symbolThirdRow("=<", listOf("*", "\"", "'", ":", ";", "!", "?")))
             }
             2 -> { // Gboard =< page, key for key
-                view.addView(row(listOf("~", "`", "|", "•", "√", "π", "÷", "×", "§", "Δ")))
-                view.addView(row(listOf("£", "¢", "€", "¥", "^", "°", "=", "{", "}", "\\")))
-                view.addView(symbolThirdRow("?123", listOf("%", "©", "®", "™", "✓", "[", "]")))
+                bodyView.addView(row(listOf("~", "`", "|", "•", "√", "π", "÷", "×", "§", "Δ")))
+                bodyView.addView(row(listOf("£", "¢", "€", "¥", "^", "°", "=", "{", "}", "\\")))
+                bodyView.addView(symbolThirdRow("?123", listOf("%", "©", "®", "™", "✓", "[", "]")))
             }
             else -> {
                 if (prefBool("number_row", false)) {
-                    view.addView(row(
+                    bodyView.addView(row(
                         if (isBangla()) listOf("১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯", "০")
                         else listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
                     ))
@@ -192,21 +210,14 @@ class KeyboardService : InputMethodService() {
                     current.rows
                 }
                 rows.dropLast(1).forEachIndexed { index, labels ->
-                    view.addView(row(labels, weightPad = if (index == 1) 0.5f else 0f))
+                    bodyView.addView(row(labels, weightPad = if (index == 1) 0.5f else 0f))
                 }
-                view.addView(thirdRow(rows.last()))
+                bodyView.addView(thirdRow(rows.last()))
             }
         }
-        view.addView(bottomRow())
+        bodyView.addView(bottomRow())
     }
 
-    /**
-     * One top bar, like Gboard: menu toggle on the left (language globe
-     * lives inside the menu),
-     * word suggestions in the SAME bar (no separate suggestion bar),
-     * voice typing mic on the right. Feature options stay hidden until
-     * the menu is toggled open.
-     */
     // ---------- customizable toolbar pins (Gboard-style) ----------
 
     private val pinTools = listOf(
@@ -291,7 +302,7 @@ class KeyboardService : InputMethodService() {
         val layout = rowContainer()
         layout.addView(iconKey(R.drawable.ic_menu, 0.8f, heightDp = 46, transparent = true) {
             panel = if (panel == Panel.MENU) Panel.NONE else Panel.MENU
-            render()
+            renderBody()
         })
         // Three pinned options, always visible (even while typing).
         repeat(3) { slot -> layout.addView(pinKey(slot)) }
@@ -459,7 +470,7 @@ class KeyboardService : InputMethodService() {
         }
         return ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, scaledDp(224)
+                LinearLayout.LayoutParams.MATCH_PARENT, scaledDp(216)
             )
             addView(content)
         }
@@ -752,20 +763,134 @@ class KeyboardService : InputMethodService() {
         }
     }
 
-    private fun fillEmojiGrid(content: LinearLayout) {
-        val emojis = listOf(
-            "😀", "😁", "😂", "🤣", "😊", "😍", "😘", "😎",
-            "🤔", "😴", "😭", "😡", "🥳", "😇", "🙏", "👍",
-            "👎", "👏", "🔥", "❤️", "💔", "✨", "🎉", "💯",
-            "👀", "🙌", "💪", "🤝", "👌", "✌️", "🫶", "😅",
-            "🥲", "😉", "🤗", "😐", "🙄", "😬", "🤯", "🥰",
-            "🌙", "⭐", "☀️", "🌧️", "🍕", "☕", "⚽", "🎮"
+    private val emojiCategories: List<Pair<String, List<String>>> = listOf(
+        "😀" to listOf(
+            "😀","😃","😄","😁","😆","😅","🤣","😂","🙂","🙃","🫠","😉","😊","😇","🥰","😍",
+            "🤩","😘","😗","☺️","😚","😙","🥲","😋","😛","😜","🤪","😝","🤑","🤗","🤭","🫢",
+            "🫣","🤫","🤔","🫡","🤐","🤨","😐","😑","😶","🫥","😶‍🌫️","😏","😒","🙄","😬","😮‍💨",
+            "🤥","🫨","🙂‍↔️","🙂‍↕️","😌","😔","😪","🤤","😴","😷","🤒","🤕","🤢","🤮","🤧","🥵",
+            "🥶","🥴","😵","😵‍💫","🤯","🤠","🥳","🥸","😎","🤓","🧐","😕","🫤","😟","🙁","☹️",
+            "😮","😯","😲","😳","🥺","🥹","😦","😧","😨","😰","😥","😢","😭","😱","😖","😣",
+            "😞","😓","😩","😫","🥱","😤","😡","😠","🤬","😈","👿","💀","☠️","💩","🤡","👹",
+            "👺","👻","👽","👾","🤖","😺","😸","😹","😻","😼","😽","🙀","😿","😾","🙈","🙉",
+            "🙊","💋","💌","💘","💝","💖","💗","💓","💞","💕","💟","❣️","💔","❤️‍🔥","❤️‍🩹","❤️",
+            "🩷","🧡","💛","💚","💙","🩵","💜","🤎","🖤","🩶","🤍","💯","💢","💥","💫","💦",
+            "💨","🕳️","💬","👁️‍🗨️","🗨️","🗯️","💭","💤"
+        ),
+        "👋" to listOf(
+            "👋","🤚","🖐️","✋","🖖","🫱","🫲","🫳","🫴","🫷","🫸","👌","🤌","🤏","✌️","🤞",
+            "🫰","🤟","🤘","🤙","👈","👉","👆","🖕","👇","☝️","🫵","👍","👎","✊","👊","🤛",
+            "🤜","👏","🙌","🫶","👐","🤲","🤝","🙏","✍️","💅","🤳","💪","🦾","🦿","🦵","🦶",
+            "👂","🦻","👃","🧠","🫀","🫁","🦷","🦴","👀","👁️","👅","👄","🫦","👶","🧒","👦",
+            "👧","🧑","👱","👨","🧔","👩","🧓","👴","👵","🙍","🙎","🙅","🙆","💁","🙋","🧏",
+            "🙇","🤦","🤷","👮","🕵️","💂","🥷","👷","🫅","🤴","👸","👳","👲","🧕","🤵","👰",
+            "🤰","🫃","🤱","👼","🎅","🤶","🦸","🦹","🧙","🧚","🧛","🧜","🧝","🧞","🧟","🧌"
+        ),
+        "🐶" to listOf(
+            "🐶","🐱","🐭","🐹","🐰","🦊","🦝","🐻","🐼","🐻‍❄️","🐨","🐯","🦁","🐮","🐷","🐽",
+            "🐸","🐵","🙈","🙉","🙊","🐒","🐔","🐧","🐦","🐤","🐣","🐥","🦆","🦅","🦉","🦇",
+            "🐺","🐗","🐴","🦄","🐝","🪱","🐛","🦋","🐌","🐞","🐜","🪰","🪲","🪳","🦟","🦗",
+            "🕷️","🕸️","🦂","🐢","🐍","🦎","🦖","🦕","🐙","🦑","🦐","🦞","🦀","🐡","🐠","🐟",
+            "🐬","🐳","🐋","🦈","🐊","🐅","🐆","🦓","🦍","🦧","🐘","🦛","🦏","🐪","🐫","🦒",
+            "🦘","🦬","🐃","🐂","🐄","🐎","🐖","🐏","🐑","🦙","🐐","🦌","🐕","🐩","🦮","🐕‍🦺",
+            "🐈","🐈‍⬛","🪶","🐓","🦃","🦤","🦚","🦜","🦢","🦩","🕊️","🐇","🦝","🦨","🦡","🦫",
+            "🦦","🦥","🐁","🐀","🐿️","🦔","🌵","🎄","🌲","🌳","🌴","🪵","🌱","🌿","☘️","🍀",
+            "🎍","🪴","🎋","🍃","🍂","🍁","🍄","🐚","🪨","🌾","💐","🌷","🌹","🥀","🌺","🌸",
+            "🌼","🌻","🪷","🌞","🌝","🌛","🌜","🌚","🌕","🌖","🌗","🌘","🌑","🌒","🌓","🌔",
+            "🌙","🌎","🌍","🌏","🪐","💫","⭐","🌟","✨","⚡","☄️","💥","🔥","🌪️","🌈","☀️",
+            "🌤️","⛅","🌥️","☁️","🌦️","🌧️","⛈️","🌩️","🌨️","❄️","☃️","⛄","🌬️","💨","💧","💦",
+            "☔","☂️","🌊","🌫️"
+        ),
+        "🍔" to listOf(
+            "🍏","🍎","🍐","🍊","🍋","🍋‍🟩","🍌","🍉","🍇","🍓","🫐","🍈","🍒","🍑","🥭","🍍",
+            "🥥","🥝","🍅","🍆","🥑","🥦","🥬","🥒","🌶️","🫑","🌽","🥕","🫒","🧄","🧅","🥔",
+            "🍠","🫚","🥐","🥯","🍞","🥖","🥨","🧀","🥚","🍳","🧈","🥞","🧇","🥓","🥩","🍗",
+            "🍖","🦴","🌭","🍔","🍟","🍕","🫓","🥪","🥙","🧆","🌮","🌯","🫔","🥗","🥘","🫕",
+            "🥫","🍝","🍜","🍲","🍛","🍣","🍱","🥟","🦪","🍤","🍙","🍚","🍘","🍥","🥠","🥮",
+            "🍢","🍡","🍧","🍨","🍦","🥧","🧁","🍰","🎂","🍮","🍭","🍬","🍫","🍿","🍩","🍪",
+            "🌰","🥜","🍯","🥛","🍼","🫖","☕","🍵","🧃","🥤","🧋","🍶","🍺","🍻","🥂","🍷",
+            "🥃","🍸","🍹","🧉","🍾","🫗","🥄","🍴","🍽️","🥣","🥡","🥢","🧂"
+        ),
+        "✈️" to listOf(
+            "🚗","🚕","🚙","🚌","🚎","🏎️","🚓","🚑","🚒","🚐","🛻","🚚","🚛","🚜","🦽","🦼",
+            "🛴","🚲","🛵","🏍️","🛺","🚨","🚔","🚍","🚘","🚖","🚡","🚠","🚟","🚃","🚋","🚞",
+            "🚝","🚄","🚅","🚈","🚂","🚆","🚇","🚊","🚉","✈️","🛫","🛬","🛩️","💺","🛰️","🚀",
+            "🛸","🚁","🛶","⛵","🚤","🛥️","🛳️","⛴️","🚢","⚓","🪝","⛽","🚧","🚦","🚥","🗺️",
+            "🗿","🗽","🗼","🏰","🏯","🏟️","🎡","🎢","🎠","⛲","⛱️","🏖️","🏝️","🏜️","🌋","⛰️",
+            "🏔️","🗻","🏕️","⛺","🏠","🏡","🏘️","🏚️","🏗️","🏭","🏢","🏬","🏣","🏤","🏥","🏦",
+            "🏨","🏪","🏫","🏩","💒","🏛️","⛪","🕌","🕍","🛕","🕋","⛩️","🛤️","🛣️","🗾","🎑",
+            "🏞️","🌅","🌄","🌠","🎇","🎆","🌇","🌆","🏙️","🌃","🌌","🌉","🌁"
+        ),
+        "⚽" to listOf(
+            "⚽","🏀","🏈","⚾","🥎","🎾","🏐","🏉","🥏","🎱","🪀","🏓","🏸","🏒","🏑","🥍",
+            "🏏","🪃","🥅","⛳","🪁","🛝","🏹","🎣","🤿","🥊","🥋","🎽","🛹","🛼","🛷","⛸️",
+            "🥌","🎿","⛷️","🏂","🪂","🏋️","🤼","🤸","⛹️","🤺","🤾","🏌️","🏇","🧘","🏄","🏊",
+            "🤽","🚣","🧗","🚵","🚴","🏆","🥇","🥈","🥉","🏅","🎖️","🏵️","🎗️","🎫","🎟️","🎪",
+            "🤹","🎭","🩰","🎨","🎬","🎤","🎧","🎼","🎹","🥁","🪘","🎷","🎺","🪗","🎸","🪕",
+            "🎻","🎲","♟️","🎯","🎳","🎮","🎰","🧩","⌚","📱","📲","💻","⌨️","🖥️","🖨️","🖱️",
+            "🖲️","🕹️","🗜️","💽","💾","💿","📀","📼","📷","📸","📹","🎥","📽️","🎞️","📞","☎️",
+            "📟","📠","📺","📻","🎙️","🎚️","🎛️","🧭","⏱️","⏲️","⏰","🕰️","⌛","⏳","📡","🔋",
+            "🪫","🔌","💡","🔦","🕯️","🪔","🧯","🛢️","💸","💵","💴","💶","💷","🪙","💰","💳",
+            "💎","⚖️","🪜","🧰","🪛","🔧","🔨","⚒️","🛠️","⛏️","🪚","🔩","⚙️","🪤","🧱","⛓️",
+            "🧲","🔫","💣","🧨","🪓","🔪","🗡️","⚔️","🛡️","🚬","⚰️","🪦","⚱️","🏺","🔮","📿",
+            "🧿","💈","⚗️","🔭","🔬","🕳️","🩹","🩺","💊","💉","🩸","🧬","🦠","🧫","🧪","🌡️",
+            "🧹","🪠","🧺","🧻","🚽","🚰","🚿","🛁","🛀","🧼","🪥","🪒","🧽","🧴","🛎️","🔑",
+            "🗝️","🚪","🪑","🛋️","🛏️","🛌","🧸","🪆","🖼️","🪞","🪟","🛍️","🛒","🎁","🎈","🎏",
+            "🎀","🪄","🪅","🎊","🎉","🎎","🏮","🎐","🧧","✉️","📩","📨","📧","💌","📥","📤",
+            "📦","🏷️","🪧","📪","📫","📬","📭","📮","📯","📜","📃","📄","📑","🧾","📊","📈",
+            "📉","🗒️","🗓️","📆","📅","🗑️","📇","🗃️","🗳️","🗄️","📋","📁","📂","🗂️","🗞️","📰",
+            "📓","📔","📒","📕","📗","📘","📙","📚","📖","🔖","🧷","🔗","📎","🖇️","📐","📏",
+            "🧮","📌","📍","✂️","🖊️","🖋️","✒️","🖌️","🖍️","📝","✏️","🔍","🔎","🔏","🔐","🔒",
+            "🔓","❤️","🧡","💛","💚","💙","💜","🖤","🤍","🤎","💔","❣️","💕","💞","💓","💗",
+            "💖","💘","💝","💟","☮️","✝️","☪️","🕉️","☸️","✡️","🔯","🕎","☯️","☦️","🛐","⛎",
+            "♈","♉","♊","♋","♌","♍","♎","♏","♐","♑","♒","♓","🆔","⚛️","🉑","☢️",
+            "☣️","📴","📳","🈶","🈚","🈸","🈺","🈷️","✴️","🆚","💮","🉐","㊙️","㊗️","🈴","🈵",
+            "🈹","🈲","🅰️","🅱️","🆎","🆑","🅾️","🆘","❌","⭕","🛑","⛔","📛","🚫","💯","💢",
+            "♨️","🚷","🚯","🚳","🚱","🔞","📵","🚭","❗","❕","❓","❔","‼️","⁉️","🔅","🔆",
+            "〽️","⚠️","🚸","🔱","⚜️","🔰","♻️","✅","🈯","💹","❇️","✳️","❎","🌐","💠","Ⓜ️",
+            "🌀","💤","🏧","🚾","♿","🅿️","🛗","🈳","🈂️","🛂","🛃","🛄","🛅","🚹","🚺","🚼",
+            "⚧️","🚻","🚮","🎦","📶","🈁","🔣","ℹ️","🔤","🔡","🔠","🆖","🆗","🆙","🆒","🆕",
+            "🆓","0️⃣","1️⃣","2️⃣","3️⃣","4️⃣","5️⃣","6️⃣","7️⃣","8️⃣","9️⃣","🔟","🔢","#️⃣","*️⃣","⏏️",
+            "▶️","⏸️","⏯️","⏹️","⏺️","⏭️","⏮️","⏩","⏪","⏫","⏬","◀️","🔼","🔽","➡️","⬅️",
+            "⬆️","⬇️","↗️","↘️","↙️","↖️","↕️","↔️","↪️","↩️","⤴️","⤵️","🔀","🔁","🔂","🔄",
+            "🔃","🎵","🎶","➕","➖","➗","✖️","🟰","♾️","💲","💱","™️","©️","®️","👁️‍🗨️","🔚",
+            "🔙","🔛","🔝","🔜","〰️","➰","➿","✔️","☑️","🔘","🔴","🟠","🟡","🟢","🔵","🟣",
+            "⚫","⚪","🟤","🔺","🔻","🔸","🔹","🔶","🔷","🔳","🔲","▪️","▫️","◾","◽","◼️",
+            "◻️","🟥","🟧","🟨","🟩","🟦","🟪","⬛","⬜","🟫","🔈","🔇","🔉","🔊","🔔","🔕",
+            "📣","📢","💬","💭","🗯️","♠️","♣️","♥️","♦️","🃏","🎴","🀄","🕐","🕑","🕒","🕓",
+            "🕔","🕕","🕖","🕗","🕘","🕙","🕚","🕛","🕜","🕝","🕞","🕟","🕠","🕡","🕢","🕣",
+            "🕤","🕥","🕦","🕧"
+        ),
+        "🏳️" to listOf(
+            "🏁","🚩","🎌","🏴","🏳️","🏳️‍🌈","🏳️‍⚧️","🏴‍☠️","🇧🇩","🇮🇳","🇵🇰","🇳🇵","🇱🇰","🇲🇻","🇧🇹","🇦🇫",
+            "🇺🇸","🇬🇧","🇨🇦","🇦🇺","🇩🇪","🇫🇷","🇮🇹","🇪🇸","🇵🇹","🇳🇱","🇧🇪","🇨🇭","🇦🇹","🇸🇪","🇳🇴","🇩🇰",
+            "🇫🇮","🇮🇪","🇵🇱","🇨🇿","🇸🇰","🇭🇺","🇷🇴","🇧🇬","🇬🇷","🇹🇷","🇷🇺","🇺🇦","🇯🇵","🇰🇷","🇨🇳","🇹🇼",
+            "🇭🇰","🇸🇬","🇲🇾","🇮🇩","🇹🇭","🇻🇳","🇵🇭","🇲🇲","🇰🇭","🇱🇦","🇸🇦","🇦🇪","🇶🇦","🇰🇼","🇴🇲","🇧🇭",
+            "🇮🇶","🇮🇷","🇮🇱","🇵🇸","🇪🇬","🇳🇬","🇰🇪","🇿🇦","🇲🇦","🇩🇿","🇹🇳","🇧🇷","🇦🇷","🇨🇱","🇵🇪","🇨🇴",
+            "🇲🇽","🇳🇿"
         )
+    )
+
+    private fun fillEmojiGrid(content: LinearLayout) {
+        // Category bar, like Gboard
+        val cats = rowContainer()
+        emojiCategories.forEachIndexed { index, (icon, _) ->
+            cats.addView(key(
+                if (index == emojiCategory) "$icon ✓" else icon,
+                1f, heightDp = 46, transparent = true
+            ) {
+                emojiCategory = index
+                renderBody()
+            })
+        }
+        content.addView(cats)
+        val emojis = emojiCategories[emojiCategory].second
         emojis.chunked(8).forEach { chunk ->
             val layout = rowContainer()
             for (emoji in chunk) {
                 layout.addView(key(emoji, 1f, heightDp = 48) { commit(emoji) })
             }
+            repeat(8 - chunk.size) { layout.addView(spacer(1f)) }
             content.addView(layout)
         }
     }
@@ -1027,7 +1152,7 @@ class KeyboardService : InputMethodService() {
         val layout = rowContainer()
         layout.addView(key(toggleLabel, 1.5f) {
             symbols = if (symbols == 1) 2 else 1
-            render()
+            renderBody()
         })
         for (label in labels) {
             layout.addView(key(label, 1f) { commit(label) })
@@ -1044,12 +1169,12 @@ class KeyboardService : InputMethodService() {
         layout.addView(key(if (symbols == 0) "?123" else "ABC", 1.0f) {
             symbols = if (symbols == 0) 1 else 0
             panel = Panel.NONE
-            render()
+            renderBody()
         })
         layout.addView(key(",", 0.65f) { commit(",") })
         layout.addView(iconKey(R.drawable.ic_emoji, 0.85f, iconPaddingDp = 3) {
             panel = if (panel == Panel.EMOJI) Panel.NONE else Panel.EMOJI
-            render()
+            renderBody()
         })
         layout.addView(key(layout().name, 3.8f) { commit(" ") })
         layout.addView(key(".", 0.75f) { commit(".") })
