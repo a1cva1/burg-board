@@ -41,7 +41,7 @@ import javax.net.ssl.HttpsURLConnection
  */
 class KeyboardService : InputMethodService() {
 
-    private enum class Panel { NONE, CLIPBOARD, EDIT, THEME, EMOJI, GIF, TRANSLATE, SETTINGS }
+    private enum class Panel { NONE, MENU, CLIPBOARD, EDIT, THEME, EMOJI, GIF, TRANSLATE, SETTINGS }
 
     private data class Theme(val name: String, val bg: Int, val key: Int, val text: Int)
 
@@ -153,7 +153,6 @@ class KeyboardService : InputMethodService() {
         view.setBackgroundColor(theme().bg)
         view.removeAllViews()
         view.addView(topBar())
-        if (menuOpen) view.addView(menuRow())
         if (panel != Panel.NONE) {
             view.addView(panelView())
             view.addView(bottomRow())
@@ -202,7 +201,7 @@ class KeyboardService : InputMethodService() {
     private fun topBar(): LinearLayout {
         val layout = rowContainer()
         layout.addView(iconKey(R.drawable.ic_menu, 0.8f, heightDp = 46, transparent = true) {
-            menuOpen = !menuOpen
+            panel = if (panel == Panel.MENU) Panel.NONE else Panel.MENU
             render()
         })
         suggestionButtons.clear()
@@ -337,6 +336,7 @@ class KeyboardService : InputMethodService() {
                 render()
             })
         }
+        tool(R.drawable.ic_menu, Panel.MENU)
         tool(R.drawable.ic_clipboard, Panel.CLIPBOARD)
         tool(R.drawable.ic_edit, Panel.EDIT)
         tool(R.drawable.ic_translate, Panel.TRANSLATE)
@@ -349,6 +349,7 @@ class KeyboardService : InputMethodService() {
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(panelNav())
         when (panel) {
+            Panel.MENU -> fillMenu(content)
             Panel.CLIPBOARD -> fillClipboard(content)
             Panel.EDIT -> fillEdit(content)
             Panel.THEME -> fillTheme(content)
@@ -370,6 +371,78 @@ class KeyboardService : InputMethodService() {
         setTextColor(theme().text)
         textSize = 15f
         setPadding(dp(12), dp(12), dp(12), dp(12))
+    }
+
+    /**
+     * Full menu section inside the keyboard: every option in one place,
+     * each one changeable right here.
+     */
+    private fun fillMenu(content: LinearLayout) {
+        fun optionRow(left: Pair<String, () -> Unit>, right: Pair<String, () -> Unit>) {
+            val row = rowContainer()
+            row.addView(key(left.first, 1f, heightDp = 56) { left.second() })
+            row.addView(key(right.first, 1f, heightDp = 56) { right.second() })
+            content.addView(row)
+        }
+        fun toggleOption(label: String, prefKey: String, default: Boolean): Pair<String, () -> Unit> {
+            val on = prefBool(prefKey, default)
+            return "$label: ${if (on) "ON" else "OFF"}" to {
+                setPrefBool(prefKey, !on)
+                render()
+            }
+        }
+        val themeMode = getSharedPreferences(Layouts.PREFS, MODE_PRIVATE)
+            .getString("theme_mode", "White") ?: "White"
+        val sizeLabel = when (kbScale()) {
+            0.85f -> "S"; 1.15f -> "L"; 1.3f -> "XL"; else -> "M"
+        }
+        optionRow(
+            "Language: ${layout().name}" to {
+                if (Layouts.activePack(this) == null) {
+                    voiceStatus = "Only English is built in. Download a language pack in the app (Open app below)."
+                } else {
+                    usePack = !usePack
+                    avroBuffer = ""
+                    currentWord = ""
+                }
+                render()
+            },
+            "Clipboard" to { captureClip(); panel = Panel.CLIPBOARD; render() }
+        )
+        optionRow(
+            "Text editing" to { panel = Panel.EDIT; render() },
+            "Translate" to { panel = Panel.TRANSLATE; render() }
+        )
+        optionRow(
+            "Emoji / GIF" to { panel = Panel.EMOJI; render() },
+            "Theme: $themeMode" to { panel = Panel.THEME; render() }
+        )
+        optionRow(
+            "Keyboard size: $sizeLabel" to {
+                val next = when (kbScale()) {
+                    0.85f -> 1.0f; 1.0f -> 1.15f; 1.15f -> 1.3f; else -> 0.85f
+                }
+                getSharedPreferences(Layouts.PREFS, MODE_PRIVATE)
+                    .edit().putFloat("kb_scale", next).apply()
+                render()
+            },
+            toggleOption("Number row", "number_row", true)
+        )
+        optionRow(
+            toggleOption("Suggestions", "suggestions", true),
+            toggleOption("Key popup", "key_popup", true)
+        )
+        optionRow(
+            "Settings" to { panel = Panel.SETTINGS; render() },
+            "Open app" to {
+                startActivity(Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        )
+        if (voiceStatus.isNotEmpty()) {
+            content.addView(panelText(voiceStatus))
+            voiceStatus = ""
+        }
     }
 
     private fun fillSettings(content: LinearLayout) {
